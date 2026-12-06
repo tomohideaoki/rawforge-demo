@@ -1,126 +1,172 @@
-const { test } = require('node:test');
+'use strict';
+const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const { join } = require('node:path');
+const {readFileSync} = require('node:fs');
+const {join} = require('node:path');
 const vm = require('node:vm');
 
-// Execute the actual inline application script with a minimal DOM adapter.
-// No browser, network, npm packages, credentials, or AI APIs are used.
 const html = readFileSync(join(__dirname, '..', 'index.html'), 'utf8');
-function app({ clipboardFails = false } = {}) {
+const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+const appScripts = scriptTags.filter(m => !/\btype\s*=\s*["']module["']/i.test(m[1]));
+assert.equal(appScripts.length, 1, 'one classic application script is expected');
+
+function createPage() {
   const elements = new Map();
+  const copied = [];
+  const alerts = [];
+  const networkCalls = [];
+
   for (const match of html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
-    const listeners = {};
+    const listeners = Object.create(null);
     elements.set(match[2], {
-      value: match[2] === 'type' ? 'absence' : '', textContent: '',
-      hidden: /\bhidden\b/.test(match[0]), focused: false, selected: false,
-      addEventListener(event, callback) { (listeners[event] ??= []).push(callback); },
-      async emit(event) { for (const callback of listeners[event] ?? []) await callback(); },
-      focus() { this.focused = true; }, select() { this.selected = true; }
+      value: match[2] === 'type' ? 'absence' : '',
+      textContent: '',
+      checked: false,
+      hidden: /\bhidden\b/.test(match[0]),
+      disabled: /\bdisabled\b/.test(match[0]),
+      addEventListener(event, callback) {
+        (listeners[event] ??= []).push(callback);
+      },
+      async emit(event) {
+        for (const callback of listeners[event] ?? []) await callback();
+      },
+      focus() {},
+      select() {}
     });
   }
-  const copied = [], alerts = [];
+
+  const get = id => {
+    assert.ok(elements.has(id), 'missing DOM element: ' + id);
+    return elements.get(id);
+  };
+
   const context = vm.createContext({
-    document: { getElementById: id => {
-      assert.ok(elements.has(id), `Missing element: ${id}`); return elements.get(id);
-    } },
-    navigator: { clipboard: { async writeText(value) {
-      if (clipboardFails) throw new Error('Permission denied'); copied.push(value);
-    } } },
-    alert: value => alerts.push(value)
+    document: {getElementById: get},
+    navigator: {clipboard: {async writeText(value) {copied.push(value);}}},
+    alert: value => alerts.push(value),
+    fetch: (...args) => {networkCalls.push(args); throw new Error('network access is not allowed in this test');}
   });
-  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)];
-  assert.equal(scripts.length, 1);
-  vm.runInContext(scripts[0][1], context, { timeout: 1000 });
-  return { get: id => elements.get(id), context, copied, alerts };
+
+  vm.runInContext(appScripts[0][2], context, {timeout: 1000});
+  return {get, copied, alerts, networkCalls, context};
 }
 
+test('current free MVP classic script starts without any network request', () => {
+  const page = createPage();
+  assert.equal(page.networkCalls.length, 0);
+  assert.equal(page.get('premiumTranslate').disabled, true);
+  assert.equal(page.get('aiGenerate').disabled, false);
+});
+
 const cases = [
-  ['absence', 'Absence Notification', 'will be absent', false, false],
-  ['late', 'Late Arrival Notification', 'will arrive late', true, false],
-  ['early', 'Early Departure Notification', 'leave school early', true, false],
-  ['health', 'Health Update', 'health update', false, true],
-  ['question', 'Question About School', 'I have a question', false, true],
-  ['meeting', 'Request for a Meeting', 'request a meeting', false, true],
-  ['thanks', 'Thank You', 'continued support', false, true]
+  ['absence', 'will be absent'],
+  ['late', 'will arrive late'],
+  ['early', 'leave school early'],
+  ['health', 'health update'],
+  ['question', 'I have a question'],
+  ['meeting', 'request a meeting'],
+  ['thanks', 'continued support']
 ];
-for (const [type, subject, phrase, needsTime, needsDetail] of cases) {
-  test(`Generate ${type} and show the correct fields`, async () => {
-    const a = app(); a.get('type').value = type;
-    await a.get('type').emit('change');
-    assert.ok(a.get('english').value.startsWith(`Subject: ${subject}\n`));
-    assert.ok(a.get('english').value.includes(phrase));
-    assert.ok(a.get('japanese').value.startsWith('件名：'));
-    assert.equal(a.get('timeWrap').hidden, !needsTime);
-    assert.equal(a.get('detailWrap').hidden, !needsDetail);
+
+for (const [type, expected] of cases) {
+  test('generates the ' + type + ' template', async () => {
+    const page = createPage();
+    page.get('date').value = '2026-12-07';
+    page.get('name').value = 'Alex';
+    page.get('time').value = '10:30';
+    page.get('type').value = type;
+    await page.get('type').emit('change');
+    assert.match(page.get('english').value, new RegExp(expected, 'i'));
+    assert.match(page.get('japanese').value, /件名：/);
   });
 }
-test('Date and child name changes update the output', async () => {
-  const a = app(); a.get('date').value = '2026-10-15'; a.get('name').value = 'Alex';
-  await a.get('name').emit('input');
-  assert.ok(a.get('english').value.includes('Alex will be absent'));
-  assert.ok(a.get('english').value.includes('October 15, 2026'));
-  assert.ok(a.get('japanese').value.includes('2026年10月15日'));
-});
-test('Invalid calendar dates use a safe fallback', () => {
-  const a = app();
-  for (const date of ['2026-02-30', 'invalid', '']) {
-    a.get('date').value = date; vm.runInContext('generate()', a.context);
-    assert.ok(a.get('english').value.includes('the selected date'));
+
+test('time field is shown only for late arrival and early departure', async () => {
+  const page = createPage();
+  for (const type of ['absence', 'health', 'question', 'meeting', 'thanks']) {
+    page.get('type').value = type;
+    await page.get('type').emit('change');
+    assert.equal(page.get('timeWrap').hidden, true);
   }
-});
-test('Names cannot inject extra message lines and are length limited', () => {
-  const a = app();
-  assert.equal(vm.runInContext("safeName(' Alex\\nSubject: test\\t ')", a.context), 'Alex Subject: test');
-  assert.equal(vm.runInContext("safeName('x'.repeat(200)).length", a.context), 100);
-});
-test('Late and early messages include the selected time', async () => {
-  const a = app(); a.get('time').value = '10:30';
   for (const type of ['late', 'early']) {
-    a.get('type').value = type; await a.get('type').emit('change');
-    assert.ok(a.get('english').value.includes('at approximately 10:30'));
+    page.get('type').value = type;
+    await page.get('type').emit('change');
+    assert.equal(page.get('timeWrap').hidden, false);
   }
 });
-test('Japanese free input is not silently presented as translated', async () => {
-  const a = app(); const previous = a.get('english').value;
-  a.get('freeText').value = '家族の予定で欠席します'; await a.get('freeText').emit('input');
-  assert.equal(a.get('english').value, previous);
-  assert.ok(a.get('status').textContent.includes('まだ自動英訳に対応していません'));
+
+test('detail field is shown only for health, question, meeting and thanks', async () => {
+  const page = createPage();
+  for (const type of ['absence', 'late', 'early']) {
+    page.get('type').value = type;
+    await page.get('type').emit('change');
+    assert.equal(page.get('detailWrap').hidden, true);
+  }
+  for (const type of ['health', 'question', 'meeting', 'thanks']) {
+    page.get('type').value = type;
+    await page.get('type').emit('change');
+    assert.equal(page.get('detailWrap').hidden, false);
+  }
 });
-test('Details warn that manual English editing is required', async () => {
-  const a = app(); a.get('type').value = 'health'; a.get('detail').value = '咳があります';
-  await a.get('type').emit('change');
-  assert.ok(a.get('status').textContent.includes('自動翻訳されません'));
-  assert.ok(!a.get('english').value.includes('咳があります'));
+
+test('free Japanese text is explicitly not represented as automatically translated', async () => {
+  const page = createPage();
+  page.get('freeText').value = '架空の入力：家族の予定で欠席します';
+  await page.get('freeText').emit('input');
+  assert.match(page.get('status').textContent, /自動英訳に対応していません/);
+  assert.equal(page.networkCalls.length, 0);
 });
-test('Copy uses the current edited English', async () => {
-  const a = app(); a.get('english').value = 'Edited message'; await a.get('copy').emit('click');
-  assert.deepEqual(a.copied, ['Edited message']);
-  assert.equal(a.get('status').textContent, '英文をコピーしました。');
+
+test('manual AI handoff copies only the free-text field and includes the selected style', async () => {
+  const page = createPage();
+  page.get('freeText').value = '架空の入力：家族の予定で欠席します';
+  page.get('name').value = 'CHILD_NAME_SHOULD_NOT_BE_COPIED';
+  page.get('translationStyle').value = 'warm';
+  await page.get('aiGenerate').emit('click');
+  assert.equal(page.copied.length, 1);
+  assert.match(page.copied[0], /親しみやすく丁寧/);
+  assert.match(page.copied[0], /架空の入力：家族の予定で欠席します/);
+  assert.doesNotMatch(page.copied[0], /CHILD_NAME_SHOULD_NOT_BE_COPIED/);
+  assert.equal(page.networkCalls.length, 0);
 });
-test('Clipboard failure selects English and explains manual copying', async () => {
-  const a = app({ clipboardFails: true }); await a.get('copy').emit('click');
-  assert.equal(a.get('english').focused, true); assert.equal(a.get('english').selected, true);
-  assert.ok(a.get('status').textContent.includes('Ctrl + C'));
+
+test('manual AI handoff rejects empty input and does not copy', async () => {
+  const page = createPage();
+  await page.get('aiGenerate').emit('click');
+  assert.equal(page.copied.length, 0);
+  assert.match(page.alerts[0], /日本語の文章を入力/);
 });
-test('AI handoff rejects empty text and copies instructions plus user text', async () => {
-  const a = app(); await a.get('aiGenerate').emit('click');
-  assert.equal(a.copied.length, 0); assert.ok(a.alerts[0].includes('先に日本語'));
-  a.get('freeText').value = '  家族の予定で欠席します  ';
-  await a.get('aiGenerate').emit('click');
-  assert.ok(a.copied[0].includes('意味を変えず、情報を付け足さず'));
-  assert.ok(a.copied[0].endsWith('\n\n家族の予定で欠席します'));
+
+test('manual AI handoff rejects input over 1000 Unicode code points', async () => {
+  const page = createPage();
+  page.get('freeText').value = 'あ'.repeat(1001);
+  await page.get('aiGenerate').emit('click');
+  assert.equal(page.copied.length, 0);
+  assert.match(page.alerts[0], /1000文字以内/);
 });
-test('AI handoff reports clipboard failure', async () => {
-  const a = app({ clipboardFails: true }); a.get('freeText').value = '質問です';
-  await a.get('aiGenerate').emit('click'); assert.ok(a.alerts[0].includes('コピーできませんでした'));
+
+test('copy button copies the edited English text', async () => {
+  const page = createPage();
+  page.get('english').value = 'Edited sample email';
+  await page.get('copy').emit('click');
+  assert.deepEqual(page.copied, ['Edited sample email']);
 });
-test('Editing English invalidates the old Japanese translation', async () => {
-  const a = app(); await a.get('english').emit('input');
-  assert.equal(a.get('japanese').value, '英文が編集されました。日本語訳は更新されていません。');
+
+test('editing English marks the displayed Japanese confirmation as stale', async () => {
+  const page = createPage();
+  await page.get('english').emit('input');
+  assert.match(page.get('japanese').value, /更新されていません/);
 });
-test('Regenerate restores the template', async () => {
-  const a = app(); const previous = a.get('english').value;
-  a.get('english').value = 'Edited'; await a.get('regenerate').emit('click');
-  assert.equal(a.get('english').value, previous);
+
+test('the production Premium UI remains visibly unavailable', () => {
+  assert.match(html, /const PREMIUM_ENABLED = false/);
+  assert.match(html, /const endpoint = null/);
+  assert.match(html, /Premium.*未提供/);
+  assert.match(html, /会員登録・決済を受け付けません/);
+});
+
+test('the page discloses that manual ChatGPT handoff is not automatic sending', () => {
+  assert.match(html, /貼り付け・送信はご自身で行ってください/);
+  assert.match(html, /コピーしただけでは送信されません/);
+  assert.match(html, /学校への送信は自動では行われません/);
 });

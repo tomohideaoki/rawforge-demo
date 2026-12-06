@@ -2,7 +2,6 @@ name: Global Parents tests
 
 on:
   schedule:
-    # 21:17 UTC = 06:17 Asia/Tokyo the next day.
     - cron: '17 21 * * *'
   pull_request:
     branches: [main]
@@ -12,12 +11,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: global-parents-tests-${{ github.ref }}
+  group: global-parents-tests-\${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   test:
-    name: Application regression tests
+    name: Free MVP smoke and release-gate tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -29,16 +28,5 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-      - name: Run regression tests
-        run: node --test tests/*.test.cjs
-      - name: Write execution summary
-        if: always()
-        env:
-          TEST_RESULT: ${{ job.status }}
-        run: |
-          {
-            echo '## Global Parents daily tests'
-            echo "Result: $TEST_RESULT"
-            echo 'Command: node --test tests/*.test.cjs'
-            echo 'No AI API, deployment, or repository write is used.'
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run current free MVP checks
+        run: node --test tests/app.test.cjs tests/free-mvp-release.test.mjs
