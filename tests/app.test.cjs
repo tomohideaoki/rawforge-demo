@@ -113,7 +113,7 @@ test('free Japanese text is explicitly not represented as automatically translat
   const page = createPage();
   page.get('freeText').value = '架空の入力：家族の予定で欠席します';
   await page.get('freeText').emit('input');
-  assert.match(page.get('status').textContent, /自動英訳されません/);
+  assert.match(page.get('status').textContent, /自動英訳に対応していません/);
   assert.equal(page.networkCalls.length, 0);
 });
 
